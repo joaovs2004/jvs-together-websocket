@@ -1,44 +1,56 @@
 # Jvs Together WebSocket
 
-This project implements a WebSocket server in **Rust** using the **tokio** and **tokio-tungstenite** crates. The server allows real-time, bidirectional communication over WebSocket connections, which will be used by [Jvs Together Client](https://github.com/joaovs2004/jvs-together-client), a project that allows users to watch YouTube videos simultaneously with others.
+Backend migrado de Rust para Java 21 e Spring Boot. O servidor aceita WebSocket nativo em `ws://localhost:9001/` e mantém o estado autoritativo das salas em memória.
 
-## Features
+## Executar
 
-- **Real-time Communication:** Establish WebSocket connections that allow bidirectional communication between the server and clients.
-- **Error Handling:** Built-in robust error handling.
+Requisitos: JDK 21+ e Maven 3.9+.
 
-## Tech Stack
+```bash
+mvn spring-boot:run
+```
 
-- **Rust**: The language used to build the server.
-- **tokio**: An asynchronous runtime for Rust, providing efficient concurrency.
-- **tokio-tungstenite**: WebSocket implementation built on top of tokio for asynchronous WebSocket connections.
-- **serde**: For serializing and deserializing messages.
-- **Youtube Data API**: The API used to get information about the youtube videos.
+Para validar a aplicação: `mvn test` e `mvn package`. A YouTube Data API é opcional para validar e obter o título do vídeo — configure `YOUTUBE_API_KEY` no ambiente; sem a chave, o servidor extrai o ID da URL e usa o ID como título. Porta padrão `9001` (`SERVER_PORT`) e intervalo de sincronização periódica padrão `4000` ms (`SYNC_INTERVAL_MS`).
 
-## Getting Started
+Docker: `docker build -t jvs-together-websocket .` e `docker run -p 9001:9001 -e YOUTUBE_API_KEY=... jvs-together-websocket`.
 
-### Prerequisites
+## Contrato WebSocket
 
-Before you begin, ensure you have the following:
+### Mensagens do cliente → servidor
+- `sendToRoom` / `JOIN` `{ roomId }`: entra na sala e recebe histórico, lista de clientes e `SYNC_STATE` imediato (`reason: "JOIN"`).
+- `setName` `{ name, roomId }`: define o nome do participante e atualiza `connectedClients`.
+- `setVideo` / `CHANGE_VIDEO` `{ url, roomId }` (ou `videoId`): altera o vídeo atual da sala (reinicia em `0.0`, `PAUSED`, `playbackRate: 1.0`), atualiza histórico e transmite `SYNC_STATE` (`reason: "VIDEO_CHANGE"`).
+- `PLAY` `{ roomId, videoId?, videoTime?, playbackRate? }` (e alias legado `setPlaying` com `status: true`).
+- `PAUSE` `{ roomId, videoId?, videoTime? }` (e alias legado `setPlaying` com `status: false`).
+- `SEEK` / `seeked` `{ roomId, videoId?, videoTime, status? }`.
+- `SET_PLAYBACK_RATE` / `setPlaybackRate` `{ roomId, playbackRate, videoTime? }`.
+- `REQUEST_SYNC` / `requestSync` `{ roomId }`: solicita um `SYNC_STATE` imediato para a sessão atual.
+- `PING` `{ clientTime }`: responde com `PONG` `{ clientTime, serverTime }` para medição de RTT/latência no cliente.
 
-- **Rust**: Install Rust from [https://www.rust-lang.org/tools/install](https://www.rust-lang.org/tools/install)
-- **Cargo**: Cargo comes bundled with Rust; it's used to manage dependencies and build the project
-- **Youtube Data API**: Get your Youtube Data Api at https://console.cloud.google.com
+### Estado autoritativo (`SYNC_STATE`)
+Enviado no late join, em toda mutação de reprodução/vídeo e periodicamente (heartbeat configurável via `SYNC_INTERVAL_MS`, padrão 4000 ms):
 
-### Running the project
+```json
+{
+  "type": "SYNC_STATE",
+  "roomId": "room-123",
+  "videoId": "youtube-video-id",
+  "videoUrl": "https://www.youtube.com/watch?v=youtube-video-id",
+  "status": "PLAYING",
+  "videoTime": 125.5,
+  "lastUpdatedAt": 1795900000000,
+  "serverTime": 1795900000000,
+  "playbackRate": 1.0,
+  "version": 42,
+  "forceSync": false,
+  "reason": "PERIODIC"
+}
+```
 
-1. Clone the repository:
-   ```bash
-   git clone https://github.com/joaovs2004/jvs-together-websocket
-   cd jvs-together-websocket
-   ```
-2. Create a .env with your Youtube Data API key:
-    ```bash
-   echo 'YOUTUBE_API_KEY="your_api_key"' > .env
-   ```
-3. Run the project with:
-    ```bash
-   cargo run
-   ```
+Quando `status == PLAYING`, o servidor projeta o tempo atual no instante do envio:
+`videoTime = storedVideoTime + ((now - lastUpdatedAt) / 1000.0) * playbackRate`.
+Quando `status == PAUSED`, `videoTime` permanece congelado.
 
-The server will be available at ws://localhost:9001
+## Sincronização e concorrência
+
+Cada sala serializa mutações com lock dedicado e incrementa `version` monotonicamente em cada atualização de estado. O armazenamento é em memória: reiniciar o processo limpa salas e histórico.
