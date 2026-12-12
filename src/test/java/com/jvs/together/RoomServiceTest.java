@@ -38,14 +38,21 @@ class RoomServiceTest {
         assertEquals(current.version(), rejected.version());
         assertTrue(rejected.playing()); assertTrue(rejected.position() >= 80);
     }
-    @Test void reconnectingParticipantCanRecoverPausedState() {
+    @Test void roomResetsToDefaultStateWhenLastParticipantLeaves() {
         var service = new RoomService(); var participant = new RoomService.Participant("u");
         service.setVideo("r", new RoomService.HistoryEntry("url", "v", "title"));
-        service.update("r", 31.25, false, null); service.join("r", participant);
+        service.update("r", 31.25, true, 1.5); service.join("r", participant);
         assertEquals("v", service.snapshot("r").videoId());
-        assertEquals(31.25, service.snapshot("r").position()); assertFalse(service.snapshot("r").playing());
-        service.leave("u"); service.join("r", new RoomService.Participant("u"));
-        assertEquals(31.25, service.snapshot("r").position());
+        assertTrue(service.snapshot("r").position() >= 31.25); assertTrue(service.snapshot("r").playing());
+        service.leave("u");
+        var reset = service.snapshot("r");
+        assertEquals("", reset.videoId());
+        assertEquals("", reset.videoUrl());
+        assertEquals(0.0, reset.position());
+        assertFalse(reset.playing());
+        assertEquals(1.0, reset.playbackRate());
+        assertEquals(0L, reset.version());
+        assertTrue(service.history("r").isEmpty());
     }
     @Test void selectingAnotherVideoResetsPlaybackAndIncrementsVersion() {
         var service = new RoomService();

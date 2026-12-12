@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
+import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 
@@ -183,5 +184,83 @@ class RoomWebSocketHandlerTest {
         assertEquals("LXb3EKWsInQ", msgs.get(0).path("videoId").asText());
         assertEquals("PLAYING", msgs.get(0).path("status").asText());
         assertEquals(5.0, msgs.get(0).path("videoTime").asDouble(), 0.05);
+    }
+
+    @Test
+    void roomResetsToDefaultStateWhenAllUsersDisconnect() throws Exception {
+        MutableClock clock = new MutableClock(5_000_000L);
+        RoomService service = new RoomService(clock);
+        RoomWebSocketHandler handler = new RoomWebSocketHandler(service, mapper);
+
+        List<JsonNode> aliceMsgs = new ArrayList<>();
+        List<JsonNode> bobMsgs = new ArrayList<>();
+        List<JsonNode> charlieMsgs = new ArrayList<>();
+        WebSocketSession alice = mockSession("alice", aliceMsgs);
+        WebSocketSession bob = mockSession("bob", bobMsgs);
+        WebSocketSession charlie = mockSession("charlie", charlieMsgs);
+
+        handler.afterConnectionEstablished(alice);
+        handler.handleTextMessage(alice, new TextMessage("{\"type\":\"sendToRoom\",\"roomId\":\"sala1\"}"));
+        handler.afterConnectionEstablished(bob);
+        handler.handleTextMessage(bob, new TextMessage("{\"type\":\"sendToRoom\",\"roomId\":\"sala1\"}"));
+
+        handler.handleTextMessage(alice, new TextMessage("{\"type\":\"setVideo\",\"roomId\":\"sala1\",\"url\":\"https://youtu.be/dQw4w9WgXcQ\"}"));
+        handler.handleTextMessage(alice, new TextMessage("{\"type\":\"PLAY\",\"roomId\":\"sala1\",\"videoTime\":45.0,\"playbackRate\":1.5}"));
+        clock.advanceMillis(4_000L);
+
+        // Alice disconnects while Bob is still in the room: state must remain preserved
+        handler.afterConnectionClosed(alice, CloseStatus.NORMAL);
+        var withBob = service.snapshot("sala1");
+        assertEquals("dQw4w9WgXcQ", withBob.videoId());
+        assertEquals(RoomService.PlaybackStatus.PLAYING, withBob.status());
+        assertEquals(51.0, withBob.videoTime(), 0.001);
+        assertEquals(1, service.history("sala1").size());
+
+        // Bob (last user) disconnects: room must reset to default state
+        handler.afterConnectionClosed(bob, CloseStatus.NORMAL);
+
+        // Charlie joins later and must receive empty default video, zero time, PAUSED, and empty history
+        handler.afterConnectionEstablished(charlie);
+        handler.handleTextMessage(charlie, new TextMessage("{\"type\":\"sendToRoom\",\"roomId\":\"sala1\"}"));
+
+        JsonNode charlieHistory = charlieMsgs.stream()
+                .filter(n -> "updateHistory".equals(n.path("type").asText()))
+                .findFirst()
+                .orElseThrow();
+        assertEquals(0, charlieHistory.path("history").size());
+
+        JsonNode charlieSync = charlieMsgs.stream()
+                .filter(n -> "SYNC_STATE".equals(n.path("type").asText()))
+                .findFirst()
+                .orElseThrow();
+        assertEquals("", charlieSync.path("videoId").asText());
+        assertEquals("PAUSED", charlieSync.path("status").asText());
+        assertEquals(0.0, charlieSync.path("videoTime").asDouble(), 0.001);
+        assertEquals(1.0, charlieSync.path("playbackRate").asDouble(), 0.001);
+        assertEquals(0L, charlieSync.path("version").asLong());
+    }
+
+    @Test
+    void roomResetsWhenLastUserSwitchesToAnotherRoom() throws Exception {
+        RoomService service = new RoomService();
+        RoomWebSocketHandler handler = new RoomWebSocketHandler(service, mapper);
+
+        List<JsonNode> aliceMsgs = new ArrayList<>();
+        WebSocketSession alice = mockSession("alice", aliceMsgs);
+
+        handler.afterConnectionEstablished(alice);
+        handler.handleTextMessage(alice, new TextMessage("{\"type\":\"sendToRoom\",\"roomId\":\"salaA\"}"));
+        handler.handleTextMessage(alice, new TextMessage("{\"type\":\"setVideo\",\"roomId\":\"salaA\",\"url\":\"https://youtu.be/dQw4w9WgXcQ\"}"));
+        handler.handleTextMessage(alice, new TextMessage("{\"type\":\"PLAY\",\"roomId\":\"salaA\",\"videoTime\":60.0}"));
+
+        // Alice switches to salaB -> salaA is now empty and must reset
+        handler.handleTextMessage(alice, new TextMessage("{\"type\":\"sendToRoom\",\"roomId\":\"salaB\"}"));
+
+        var reset = service.snapshot("salaA");
+        assertEquals("", reset.videoId());
+        assertEquals(0.0, reset.videoTime(), 0.001);
+        assertEquals(RoomService.PlaybackStatus.PAUSED, reset.status());
+        assertEquals(1.0, reset.playbackRate(), 0.001);
+        assertTrue(service.history("salaA").isEmpty());
     }
 }

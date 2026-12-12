@@ -111,6 +111,19 @@ public class RoomService {
             return snapshot();
         }
 
+        synchronized void reset() {
+            this.history.clear();
+            this.videoId = "";
+            this.videoUrl = "";
+            this.status = PlaybackStatus.PAUSED;
+            this.videoTime = 0.0;
+            this.playbackRate = 1.0;
+            this.lastUpdatedAt = clock.millis();
+            this.version = 0L;
+            this.readyCount = 0;
+            this.rewindAnnounced = false;
+        }
+
         private double computeCurrentTime(long now) {
             if (status != PlaybackStatus.PLAYING) {
                 return videoTime;
@@ -137,14 +150,20 @@ public class RoomService {
     }
 
     public void join(String roomId, Participant participant) {
-        Room target = room(roomId);
-        synchronized (target) {
-            target.participants.putIfAbsent(participant.id, participant);
-        }
+        rooms.compute(roomId, (id, existing) -> {
+            Room target = existing != null ? existing : new Room(id, clock);
+            synchronized (target) {
+                target.participants.putIfAbsent(participant.id, participant);
+            }
+            return target;
+        });
     }
 
     public void setParticipantName(String roomId, String userId, String name) {
-        Room target = room(roomId);
+        Room target = rooms.get(roomId);
+        if (target == null) {
+            return;
+        }
         synchronized (target) {
             Participant participant = target.participants.get(userId);
             if (participant != null) {
@@ -154,43 +173,65 @@ public class RoomService {
     }
 
     public String leave(String userId) {
-        for (var entry : rooms.entrySet()) {
-            Room target = entry.getValue();
-            synchronized (target) {
-                if (target.participants.remove(userId) != null) {
-                    return entry.getKey();
+        for (String roomId : List.copyOf(rooms.keySet())) {
+            boolean[] removed = {false};
+            rooms.computeIfPresent(roomId, (id, target) -> {
+                synchronized (target) {
+                    if (target.participants.remove(userId) != null) {
+                        removed[0] = true;
+                        if (target.participants.isEmpty()) {
+                            target.reset();
+                            return null;
+                        }
+                    }
                 }
+                return target;
+            });
+            if (removed[0]) {
+                return roomId;
             }
         }
         return null;
     }
 
     public void leave(String roomId, String userId) {
-        Room target = rooms.get(roomId);
-        if (target == null) {
-            return;
-        }
-        synchronized (target) {
-            target.participants.remove(userId);
-        }
+        rooms.computeIfPresent(roomId, (id, target) -> {
+            synchronized (target) {
+                if (target.participants.remove(userId) != null && target.participants.isEmpty()) {
+                    target.reset();
+                    return null;
+                }
+            }
+            return target;
+        });
     }
 
     public List<String> clients(String roomId) {
-        Room target = room(roomId);
+        Room target = rooms.get(roomId);
+        if (target == null) {
+            return List.of();
+        }
         synchronized (target) {
             return target.participants.values().stream().map(p -> p.name).toList();
         }
     }
 
     public List<HistoryEntry> history(String roomId) {
-        Room target = room(roomId);
+        Room target = rooms.get(roomId);
+        if (target == null) {
+            return List.of();
+        }
         synchronized (target) {
             return List.copyOf(target.history);
         }
     }
 
     public Snapshot snapshot(String roomId) {
-        return room(roomId).snapshot();
+        Room target = rooms.get(roomId);
+        if (target == null) {
+            return new Snapshot(roomId, "", "", PlaybackStatus.PAUSED, 0.0, 1.0, clock.millis(), 0L);
+        }
+        return target.snapshot();
     }
 
     public Snapshot update(String roomId, Double position, Boolean playing, Double rate) {

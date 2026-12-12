@@ -183,7 +183,10 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
         if (oldRoom != null && !oldRoom.equals(roomId)) {
             synchronized (roomLock(oldRoom)) {
                 rooms.leave(oldRoom, userId);
-                broadcast(oldRoom, Map.of("type", "connectedClients", "clients", rooms.clients(oldRoom)));
+                var remainingClients = rooms.clients(oldRoom);
+                if (!remainingClients.isEmpty()) {
+                    broadcast(oldRoom, Map.of("type", "connectedClients", "clients", remainingClients));
+                }
             }
         }
 
